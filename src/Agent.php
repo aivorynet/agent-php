@@ -83,7 +83,7 @@ class Agent
             return;
         }
 
-        echo "[AIVory Monitor] Initializing agent v1.0.0\n";
+        echo "[AIVory Monitor] Initializing agent v0.2.0\n";
         echo "[AIVory Monitor] Environment: {$config->environment}\n";
 
         self::$instance = new self($config);
@@ -105,8 +105,11 @@ class Agent
         // Connect to backend
         self::$instance->connection->connect();
 
-        // Register shutdown handler
-        register_shutdown_function([self::class, 'shutdown']);
+        // Register shutdown handler from a shutdown function, so that it runs
+        // after the shutdown functions of the host and sends their errors too
+        register_shutdown_function(static function (): void {
+            register_shutdown_function([self::class, 'shutdown']);
+        });
 
         self::$initialized = true;
         echo "[AIVory Monitor] Agent initialized successfully\n";
@@ -210,6 +213,16 @@ class Agent
     }
 
     /**
+     * Waits until all captured errors are sent, at most $timeout seconds.
+     *
+     * @return bool False if errors are still queued.
+     */
+    public static function flush(float $timeout = 3.0): bool
+    {
+        return self::$instance === null || self::$instance->connection->flush($timeout);
+    }
+
+    /**
      * Shuts down the agent gracefully.
      */
     public static function shutdown(): void
@@ -222,6 +235,7 @@ class Agent
             echo "[AIVory Monitor] Shutting down agent\n";
         }
 
+        self::$instance->connection->flushAtExit();
         self::$instance->exceptionCapture->uninstall();
         self::$instance->connection->disconnect();
 

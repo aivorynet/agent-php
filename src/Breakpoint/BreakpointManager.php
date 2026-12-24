@@ -19,6 +19,7 @@ class BreakpointManager
 
     private Config $config;
     private BackendConnection $connection;
+    private int $valuesLeft = 1000;
     /** @var array<string, BreakpointInfo> */
     private array $breakpoints = [];
     private int $captureCount = 0;
@@ -186,6 +187,7 @@ class BreakpointManager
             return $variables;
         }
 
+        $this->valuesLeft = 1000;
         foreach ($frame['args'] as $i => $value) {
             $name = "arg{$i}";
             $variables[$name] = $this->captureVariable($name, $value, 0);
@@ -229,6 +231,9 @@ class BreakpointManager
             if ($depth < $this->config->maxVariableDepth && $count <= 10) {
                 $children = [];
                 foreach ($value as $k => $v) {
+                    if ($this->valuesLeft-- <= 0) {
+                        break;
+                    }
                     $key = (string)$k;
                     $children[$key] = $this->captureVariable($key, $v, $depth + 1);
                 }

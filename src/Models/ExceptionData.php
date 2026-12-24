@@ -10,14 +10,14 @@ namespace AIVory\Monitor\Models;
 class ExceptionData implements \JsonSerializable
 {
     public string $exceptionType;
-    public ?string $message;
-    public ?string $filePath;
-    public int $lineNumber;
-    public ?string $methodName;
-    public ?string $className;
+    public ?string $message = null;
+    public ?string $filePath = null;
+    public int $lineNumber = 0;
+    public ?string $methodName = null;
+    public ?string $className = null;
     public string $severity;
     public string $runtime = 'php';
-    public ?string $runtimeVersion;
+    public ?string $runtimeVersion = null;
     /** @var StackFrameData[] */
     public array $stackTrace = [];
     /** @var array<string, mixed>|null */

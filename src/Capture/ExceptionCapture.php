@@ -19,8 +19,16 @@ class ExceptionCapture
     private BackendConnection $connection;
     /** @var array<string, bool> */
     private array $capturedFingerprints = [];
-    private ?\Throwable $previousExceptionHandler = null;
-    private ?callable $previousErrorHandler = null;
+    private const MAX_VALUES = 1000;
+
+    /** @var callable|null */
+    private $previousExceptionHandler = null;
+    /** @var callable|null */
+    private $previousErrorHandler = null;
+    private bool $active = false;
+    private bool $busy = false;
+    private bool $crashCaptured = false;
+    private int $valuesLeft = self::MAX_VALUES;
 
     public function __construct(Config $config, BackendConnection $connection)
     {
@@ -33,6 +41,8 @@ class ExceptionCapture
      */
     public function install(): void
     {
+        $this->active = true;
+
         // Install exception handler
         $previousHandler = set_exception_handler([$this, 'handleException']);
         if ($previousHandler !== null) {
@@ -58,8 +68,8 @@ class ExceptionCapture
      */
     public function uninstall(): void
     {
-        restore_exception_handler();
-        restore_error_handler();
+        // Not restore_*_handler(): the top handler can be one of the host
+        $this->active = false;
 
         if ($this->config->debug) {
             echo "[AIVory Monitor] Exception handlers uninstalled\n";
@@ -82,12 +92,21 @@ class ExceptionCapture
      */
     public function handleException(\Throwable $exception): void
     {
-        $this->captureException($exception, 'critical');
+        if ($this->active) {
+            $this->crashCaptured = true;
+            $this->connection->beginExit();
+            $this->captureException($exception, 'critical');
+            $this->connection->flushAtExit();
+        }
 
         // Call previous handler if exists
         if ($this->previousExceptionHandler !== null) {
             call_user_func($this->previousExceptionHandler, $exception);
+            return;
         }
+
+        // PHP then writes its usual "Uncaught" error and exit code
+        throw $exception;
     }
 
     /**
@@ -95,11 +114,29 @@ class ExceptionCapture
      */
     public function handleError(int $errno, string $errstr, string $errfile, int $errline): bool
     {
-        // Check sampling rate
-        if ($this->config->samplingRate < 1.0 && mt_rand() / mt_getrandmax() > $this->config->samplingRate) {
-            return false;
+        // Skip errors that "@" or error_reporting() hide, and errors of the agent itself
+        if ($this->active && !$this->busy && (error_reporting() & $errno)
+            && ($this->config->samplingRate >= 1.0 || mt_rand() / mt_getrandmax() <= $this->config->samplingRate)) {
+            $this->busy = true;
+            try {
+                $this->captureError($errno, $errstr, $errfile, $errline);
+            } catch (\Throwable) {
+                // The agent must not break the host
+            } finally {
+                $this->busy = false;
+            }
         }
 
+        // Call previous handler if exists
+        if ($this->previousErrorHandler !== null) {
+            return call_user_func($this->previousErrorHandler, $errno, $errstr, $errfile, $errline) !== false;
+        }
+
+        return false;
+    }
+
+    private function captureError(int $errno, string $errstr, string $errfile, int $errline): void
+    {
         $severity = $this->errorLevelToSeverity($errno);
 
         $exceptionData = new ExceptionData();
@@ -112,13 +149,6 @@ class ExceptionCapture
         $exceptionData->stackTrace = $this->buildStackFrames(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS));
 
         $this->connection->sendException($exceptionData);
-
-        // Call previous handler if exists
-        if ($this->previousErrorHandler !== null) {
-            return call_user_func($this->previousErrorHandler, $errno, $errstr, $errfile, $errline);
-        }
-
-        return false;
     }
 
     /**
@@ -127,6 +157,9 @@ class ExceptionCapture
     public function handleShutdown(): void
     {
         $error = error_get_last();
+        if (!$this->active || $this->crashCaptured) {
+            return;
+        }
         if ($error !== null && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR])) {
             $exceptionData = new ExceptionData();
             $exceptionData->exceptionType = $this->errorLevelToString($error['type']);
@@ -136,7 +169,9 @@ class ExceptionCapture
             $exceptionData->severity = 'critical';
             $exceptionData->runtimeVersion = PHP_VERSION;
 
+            $this->connection->beginExit();
             $this->connection->sendException($exceptionData);
+            $this->connection->flushAtExit();
         }
     }
 
@@ -178,6 +213,7 @@ class ExceptionCapture
      */
     private function buildExceptionData(\Throwable $exception, string $severity, ?array $context): ExceptionData
     {
+        $this->valuesLeft = self::MAX_VALUES;
         $data = new ExceptionData();
         $data->exceptionType = get_class($exception);
         $data->message = $exception->getMessage();
@@ -377,13 +413,38 @@ class ExceptionCapture
 
             // Capture arguments if available and depth allows
             if ($this->config->maxVariableDepth > 0 && isset($frame['args'])) {
-                $frameData->localVariables = $this->captureVariables($frame['args'], 0);
+                $frameData->localVariables = $this->captureVariables($this->namedArguments($frame), 0);
             }
 
             $frames[] = $frameData;
         }
 
         return $frames;
+    }
+
+    /**
+     * Gives the arguments their parameter names, so that a secret is found by its name.
+     *
+     * @param array<string, mixed> $frame
+     * @return array<mixed>
+     */
+    private function namedArguments(array $frame): array
+    {
+        try {
+            $function = isset($frame['class'])
+                ? new \ReflectionMethod($frame['class'], $frame['function'])
+                : new \ReflectionFunction($frame['function']);
+            $parameters = $function->getParameters();
+        } catch (\Throwable) {
+            return $frame['args'];
+        }
+
+        $named = [];
+        foreach ($frame['args'] as $i => $value) {
+            $named[isset($parameters[$i]) ? $parameters[$i]->getName() : $i] = $value;
+        }
+
+        return $named;
     }
 
     /**
@@ -396,6 +457,10 @@ class ExceptionCapture
         $index = 0;
 
         foreach ($vars as $key => $value) {
+            if ($this->valuesLeft <= 0) {
+                break;
+            }
+            $this->valuesLeft--;
             $name = is_string($key) ? $key : "arg{$index}";
             $result[$name] = $this->captureVariable($name, $value, $depth);
             $index++;
@@ -461,7 +526,7 @@ class ExceptionCapture
         $trace = $exception->getTrace();
         $topFrames = array_slice($trace, 0, 3);
 
-        $parts = [get_class($exception)];
+        $parts = [get_class($exception), $exception->getFile() . ':' . $exception->getLine()];
         foreach ($topFrames as $frame) {
             $parts[] = ($frame['class'] ?? '') . '::' . ($frame['function'] ?? '');
         }

@@ -26,7 +26,7 @@ class Config
         string $environment = 'production',
         ?string $applicationName = null,
         float $samplingRate = 1.0,
-        int $maxVariableDepth = 10,
+        int $maxVariableDepth = 3,
         bool $debug = false,
         bool $enableBreakpoints = true,
         int $heartbeatIntervalMs = 30000,
@@ -55,7 +55,7 @@ class Config
             environment: getenv('AIVORY_ENVIRONMENT') ?: 'production',
             applicationName: getenv('AIVORY_APP_NAME') ?: null,
             samplingRate: (float)(getenv('AIVORY_SAMPLING_RATE') ?: 1.0),
-            maxVariableDepth: (int)(getenv('AIVORY_MAX_DEPTH') ?: 10),
+            maxVariableDepth: (int)(getenv('AIVORY_MAX_DEPTH') ?: 3),
             debug: strtolower(getenv('AIVORY_DEBUG') ?: 'false') === 'true',
             enableBreakpoints: strtolower(getenv('AIVORY_ENABLE_BREAKPOINTS') ?: 'true') === 'true'
         );

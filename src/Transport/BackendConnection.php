@@ -13,6 +13,11 @@ use AIVory\Monitor\Models\SnapshotData;
  */
 class BackendConnection
 {
+    private const MAX_QUEUE = 100;
+    private const MAX_BACKOFF = 60;
+    private const CONNECT_TIMEOUT = 2.0;
+    private const EXIT_TIMEOUT = 3.0;
+
     private Config $config;
     private $socket = null;
     private bool $connected = false;
@@ -23,6 +28,10 @@ class BackendConnection
     private array $eventHandlers = [];
     /** @var string[] */
     private array $messageQueue = [];
+    private bool $stopped = false;
+    private float $nextAttemptAt = 0.0;
+    private string $readBuffer = '';
+    private ?float $exitDeadline = null;
 
     public function __construct(Config $config)
     {
@@ -31,13 +40,18 @@ class BackendConnection
     }
 
     /**
-     * Connects to the backend.
+     * Connects to the backend. A failed attempt does not block: the next one
+     * runs when the agent is used again after the backoff time.
      */
     public function connect(): bool
     {
-        if ($this->connected) {
-            return true;
-        }
+        $this->stopped = false;
+        return $this->connected || $this->open(self::CONNECT_TIMEOUT);
+    }
+
+    private function open(float $timeout): bool
+    {
+        $deadline = microtime(true) + $timeout;
 
         try {
             $urlParts = parse_url($this->config->backendUrl);
@@ -54,15 +68,16 @@ class BackendConnection
             ]);
 
             $address = ($scheme === 'wss' ? 'ssl://' : 'tcp://') . $host . ':' . $port;
-            $this->socket = @stream_socket_client($address, $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $context);
+            $socket = @stream_socket_client($address, $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $context);
 
-            if ($this->socket === false) {
+            if ($socket === false) {
                 if ($this->config->debug) {
                     echo "[AIVory Monitor] Connection failed: {$errstr} ({$errno})\n";
                 }
                 $this->scheduleReconnect();
                 return false;
             }
+            $this->socket = $socket;
 
             // Perform WebSocket handshake
             $key = base64_encode(random_bytes(16));
@@ -76,55 +91,102 @@ class BackendConnection
                 "Authorization: Bearer {$this->config->apiKey}",
             ];
 
-            fwrite($this->socket, implode("\r\n", $headers) . "\r\n\r\n");
+            @fwrite($this->socket, implode("\r\n", $headers) . "\r\n\r\n");
 
-            $response = fread($this->socket, 1024);
-            if (strpos($response, '101') === false) {
+            $response = '';
+            while (($headEnd = strpos($response, "\r\n\r\n")) === false) {
+                $left = $deadline - microtime(true);
+                if ($left <= 0 || feof($this->socket)) {
+                    break;
+                }
+                stream_set_timeout($this->socket, (int) $left, (int) (fmod($left, 1.0) * 1000000));
+                $chunk = @fread($this->socket, 1024);
+                if ($chunk === false) {
+                    break;
+                }
+                $response .= $chunk;
+            }
+
+            if ($headEnd === false || !str_contains(strtok($response, "\r\n") ?: '', '101')) {
                 if ($this->config->debug) {
                     echo "[AIVory Monitor] WebSocket handshake failed\n";
                 }
-                fclose($this->socket);
-                $this->socket = null;
-                $this->scheduleReconnect();
+                $this->drop();
                 return false;
             }
 
             stream_set_blocking($this->socket, false);
+            $this->readBuffer = substr($response, $headEnd + 4);
             $this->connected = true;
-            $this->reconnectAttempts = 0;
 
             if ($this->config->debug) {
                 echo "[AIVory Monitor] WebSocket connected\n";
             }
 
             $this->authenticate();
-            return true;
+            return $this->connected;
 
         } catch (\Throwable $e) {
             if ($this->config->debug) {
                 echo "[AIVory Monitor] Connection error: " . $e->getMessage() . "\n";
             }
-            $this->scheduleReconnect();
+            $this->drop();
             return false;
         }
     }
 
     /**
-     * Disconnects from the backend.
+     * Disconnects from the backend. No reconnect follows.
      */
     public function disconnect(): void
     {
-        if ($this->socket !== null) {
-            @fclose($this->socket);
-            $this->socket = null;
-        }
-
-        $this->connected = false;
-        $this->authenticated = false;
+        $this->stopped = true;
+        $this->close();
 
         if ($this->config->debug) {
             echo "[AIVory Monitor] Disconnected\n";
         }
+    }
+
+    /**
+     * Waits until all queued messages are sent, at most $timeout seconds.
+     *
+     * @return bool False if messages are still queued.
+     */
+    public function flush(float $timeout = 3.0): bool
+    {
+        $deadline = microtime(true) + $timeout;
+        // Try at once, do not wait for the backoff
+        $this->nextAttemptAt = 0.0;
+
+        while ($this->messageQueue !== []) {
+            $left = $deadline - microtime(true);
+            if ($this->stopped || $left <= 0) {
+                return false;
+            }
+            if (!$this->connected && microtime(true) < $this->nextAttemptAt) {
+                usleep((int) (min(0.05, $left) * 1000000));
+                continue;
+            }
+            $this->poll(min(0.05, $left), min(self::CONNECT_TIMEOUT, $left));
+        }
+
+        return true;
+    }
+
+    /**
+     * Starts the end of the process: from now on sends only queue, and
+     * flushAtExit() has one time budget for all its calls.
+     */
+    public function beginExit(): void
+    {
+        $this->exitDeadline ??= microtime(true) + self::EXIT_TIMEOUT;
+    }
+
+    public function flushAtExit(): bool
+    {
+        $this->beginExit();
+        return $this->flush(max(0.0, $this->exitDeadline - microtime(true)));
     }
 
     /**
@@ -169,6 +231,12 @@ class BackendConnection
      */
     public function sendHeartbeat(): void
     {
+        // A heartbeat must not take the place of an error in the queue
+        $this->poll();
+        if (!$this->authenticated) {
+            return;
+        }
+
         $this->send('heartbeat', [
             'timestamp' => time() * 1000,
             'agent_id' => $this->agentId,
@@ -184,21 +252,103 @@ class BackendConnection
      */
     public function processMessages(): void
     {
-        if (!$this->connected || $this->socket === null) {
+        $this->poll();
+    }
+
+    /**
+     * Reconnects if due, reads what is there and sends the queue.
+     */
+    private function poll(float $wait = 0.0, float $connectTimeout = self::CONNECT_TIMEOUT): void
+    {
+        if ($this->stopped) {
             return;
         }
-
-        $data = @fread($this->socket, 65535);
-        if ($data === false || $data === '') {
-            return;
+        if (!$this->connected) {
+            if (microtime(true) < $this->nextAttemptAt || !$this->open($connectTimeout)) {
+                return;
+            }
         }
 
-        $decoded = $this->decodeWebSocketFrame($data);
-        if ($decoded === null) {
-            return;
+        try {
+            $read = [$this->socket];
+            $write = $except = null;
+            @stream_select($read, $write, $except, (int) $wait, (int) (fmod($wait, 1.0) * 1000000));
+            // Always read: TLS can hold data that stream_select() does not see
+            while (($chunk = @fread($this->socket, 65535)) !== false && $chunk !== '') {
+                $this->readBuffer .= $chunk;
+            }
+
+            while ($this->connected && ($frame = $this->nextFrame()) !== null) {
+                $this->handleMessage($frame);
+            }
+
+            if ($this->connected && feof($this->socket)) {
+                $this->drop();
+                return;
+            }
+
+            $this->sendQueued();
+        } catch (\Throwable $e) {
+            if ($this->config->debug) {
+                echo "[AIVory Monitor] Connection error: " . $e->getMessage() . "\n";
+            }
+            $this->drop();
+        }
+    }
+
+    // A message leaves the queue only after it was written.
+    private function sendQueued(): void
+    {
+        while ($this->authenticated && $this->messageQueue !== []) {
+            if (!$this->write($this->messageQueue[0])) {
+                $this->drop();
+                return;
+            }
+            array_shift($this->messageQueue);
+        }
+    }
+
+    private function write(string $json): bool
+    {
+        if ($this->socket === null) {
+            return false;
         }
 
-        $this->handleMessage($decoded);
+        $frame = $this->encodeWebSocketFrame($json);
+        $deadline = microtime(true) + 1.0;
+
+        while ($frame !== '') {
+            $written = @fwrite($this->socket, $frame);
+            if ($written === false || microtime(true) >= $deadline) {
+                return false;
+            }
+            $frame = (string) substr($frame, $written);
+            if ($written === 0) {
+                $read = $except = null;
+                $write = [$this->socket];
+                @stream_select($read, $write, $except, 0, 50000);
+            }
+        }
+
+        return true;
+    }
+
+    private function close(): void
+    {
+        if ($this->socket !== null) {
+            @fclose($this->socket);
+            $this->socket = null;
+        }
+
+        $this->connected = false;
+        $this->authenticated = false;
+        $this->readBuffer = '';
+    }
+
+    private function drop(): void
+    {
+        $this->close();
+        $this->scheduleReconnect();
     }
 
     /**
@@ -219,26 +369,29 @@ class BackendConnection
 
     private function send(string $type, array $payload): void
     {
-        $message = [
+        $json = $this->encode([
             'type' => $type,
-            'payload' => $payload,
+            'payload' => Scrubber::scrubPayload($payload),
             'timestamp' => time() * 1000,
-        ];
-
-        $json = json_encode($message);
-        if ($json === false) {
+        ]);
+        if ($json === null) {
             return;
         }
 
-        if ($this->connected && $this->socket !== null && $this->authenticated) {
-            $frame = $this->encodeWebSocketFrame($json);
-            @fwrite($this->socket, $frame);
-        } else {
-            $this->messageQueue[] = $json;
-            if (count($this->messageQueue) > 100) {
-                array_shift($this->messageQueue);
-            }
+        $this->messageQueue[] = $json;
+        if (count($this->messageQueue) > self::MAX_QUEUE) {
+            array_shift($this->messageQueue);
         }
+
+        if ($this->exitDeadline === null) {
+            $this->poll();
+        }
+    }
+
+    private function encode(array $message): ?string
+    {
+        $json = json_encode($message, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        return $json === false ? null : $json;
     }
 
     private function authenticate(): void
@@ -250,7 +403,7 @@ class BackendConnection
             'environment' => $this->config->environment,
             'runtime' => 'php',
             'runtime_version' => PHP_VERSION,
-            'agent_version' => '0.1.2',
+            'agent_version' => '0.2.0',
         ];
 
         if ($this->config->applicationName !== null) {
@@ -263,10 +416,9 @@ class BackendConnection
             'timestamp' => time() * 1000,
         ];
 
-        $json = json_encode($message);
-        if ($json !== false && $this->socket !== null) {
-            $frame = $this->encodeWebSocketFrame($json);
-            @fwrite($this->socket, $frame);
+        $json = $this->encode($message);
+        if ($json !== null && !$this->write($json)) {
+            $this->drop();
         }
     }
 
@@ -286,6 +438,8 @@ class BackendConnection
             }
 
             switch ($type) {
+                case 'heartbeat_ack':
+                    break;
                 case 'registered':
                     $this->handleRegistered($payload);
                     break;
@@ -309,18 +463,10 @@ class BackendConnection
     private function handleRegistered(array $payload): void
     {
         $this->authenticated = true;
+        $this->reconnectAttempts = 0;
 
         if (isset($payload['agent_id'])) {
             $this->agentId = $payload['agent_id'];
-        }
-
-        // Flush queued messages
-        while (count($this->messageQueue) > 0) {
-            $msg = array_shift($this->messageQueue);
-            if ($msg !== null && $this->socket !== null) {
-                $frame = $this->encodeWebSocketFrame($msg);
-                @fwrite($this->socket, $frame);
-            }
         }
 
         if ($this->config->debug) {
@@ -337,7 +483,6 @@ class BackendConnection
 
         if ($code === 'auth_error' || $code === 'invalid_api_key') {
             echo "[AIVory Monitor] Authentication failed, disabling reconnect\n";
-            $this->config->maxReconnectAttempts = 0;
             $this->disconnect();
         }
     }
@@ -351,21 +496,13 @@ class BackendConnection
 
     private function scheduleReconnect(): void
     {
-        if ($this->reconnectAttempts >= $this->config->maxReconnectAttempts) {
-            echo "[AIVory Monitor] Max reconnect attempts reached\n";
-            return;
-        }
-
+        $delay = min(2 ** min($this->reconnectAttempts, 6), self::MAX_BACKOFF);
         $this->reconnectAttempts++;
-        $delay = min(1000 * pow(2, $this->reconnectAttempts - 1), 60000);
+        $this->nextAttemptAt = microtime(true) + $delay;
 
         if ($this->config->debug) {
-            echo "[AIVory Monitor] Reconnecting in {$delay}ms (attempt {$this->reconnectAttempts})\n";
+            echo "[AIVory Monitor] Reconnecting in {$delay}s (attempt {$this->reconnectAttempts})\n";
         }
-
-        // Sleep for the computed delay then attempt reconnection
-        usleep((int)($delay * 1000));
-        $this->connect();
     }
 
     private function generateAgentId(): string
@@ -405,47 +542,59 @@ class BackendConnection
         return $frame;
     }
 
-    private function decodeWebSocketFrame(string $data): ?string
+    /**
+     * Takes the next text message from the read buffer.
+     */
+    private function nextFrame(): ?string
     {
-        if (strlen($data) < 2) {
-            return null;
-        }
+        while (strlen($this->readBuffer) >= 2) {
+            $byte2 = ord($this->readBuffer[1]);
+            $opcode = ord($this->readBuffer[0]) & 0x0f;
+            $masked = ($byte2 & 0x80) !== 0;
+            $length = $byte2 & 0x7f;
+            $offset = 2;
 
-        $byte1 = ord($data[0]);
-        $byte2 = ord($data[1]);
+            if ($length === 126) {
+                if (strlen($this->readBuffer) < 4) {
+                    return null;
+                }
+                $length = unpack('n', substr($this->readBuffer, 2, 2))[1];
+                $offset = 4;
+            } elseif ($length === 127) {
+                if (strlen($this->readBuffer) < 10) {
+                    return null;
+                }
+                $length = unpack('J', substr($this->readBuffer, 2, 8))[1];
+                $offset = 10;
+            }
 
-        $opcode = $byte1 & 0x0f;
-        $masked = ($byte2 & 0x80) !== 0;
-        $length = $byte2 & 0x7f;
-
-        $offset = 2;
-
-        if ($length === 126) {
-            if (strlen($data) < 4) {
+            $mask = '';
+            if ($masked) {
+                $mask = substr($this->readBuffer, $offset, 4);
+                $offset += 4;
+            }
+            if (strlen($this->readBuffer) < $offset + $length) {
                 return null;
             }
-            $length = unpack('n', substr($data, 2, 2))[1];
-            $offset = 4;
-        } elseif ($length === 127) {
-            if (strlen($data) < 10) {
+
+            $payload = (string) substr($this->readBuffer, $offset, $length);
+            $this->readBuffer = (string) substr($this->readBuffer, $offset + $length);
+
+            if ($masked) {
+                for ($i = 0; $i < $length; $i++) {
+                    $payload[$i] = $payload[$i] ^ $mask[$i % 4];
+                }
+            }
+
+            if ($opcode === 0x8) {
+                $this->drop();
                 return null;
             }
-            $length = unpack('J', substr($data, 2, 8))[1];
-            $offset = 10;
-        }
-
-        if ($masked) {
-            $mask = substr($data, $offset, 4);
-            $offset += 4;
-            $payload = substr($data, $offset, $length);
-
-            $decoded = '';
-            for ($i = 0; $i < strlen($payload); $i++) {
-                $decoded .= $payload[$i] ^ $mask[$i % 4];
+            if ($opcode === 0x1) {
+                return $payload;
             }
-            return $decoded;
         }
 
-        return substr($data, $offset, $length);
+        return null;
     }
 }
